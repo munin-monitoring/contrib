@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+=encoding utf8
+
+=head1 NAME
+
+chia - Munin plugin to monitor a Chia (XCH) full node and farm
+
+
+=head1 APPLICABLE SYSTEMS
+
+Hosts running a Chia farmer with its full node (L<https://www.chia.net/>). Plots of remote
+harvesters connected to the farmer are included. Requires Python 3.6 or later and no additional
+modules.
+
+
+=head1 CONFIGURATION
+
+The plugin sends read-only requests to the local RPC interfaces of the full node and the farmer.
+They require private TLS keys, which only the user running Chia can read:
+
+  [chia]
+  user chia
+  env.chia_ssl_dir /home/chia/.chia/mainnet/config/ssl
+  env.full_node_port 8555
+  env.farmer_port 8559
+  env.rpc_timeout 10
+
+The values above for the ports and the timeout (in seconds, for each request) are the defaults.
+"chia_ssl_dir" defaults to "~/.chia/mainnet/config/ssl".
+
+The systemd unit of munin-node usually contains "ProtectHome=true", which hides the home
+directories from all plugins. If Chia is installed in one of them, all values are unknown until
+the directory of the keys is made available elsewhere. Run "systemctl edit munin-node", add the
+following lines and restart munin-node:
+
+  [Service]
+  BindReadOnlyPaths=/home/chia/.chia/mainnet/config/ssl:/run/chia-munin-ssl
+
+Then use that path in the configuration of the plugin:
+
+  env.chia_ssl_dir /run/chia-munin-ssl
+
+
+=head1 INTERPRETATION
+
+=over 4
+
+=item * B<chia_height>, B<chia_behind>: height of the node and of the network, and the difference.
+The height of the network is one that at least three peers have reached.
+
+=item * B<chia_plots>, B<chia_plot_space>: number and size of the plots. A drop usually means that
+a disk was lost.
+
+=item * B<chia_signage_points>: signage points the farmer received recently. Nothing is farmed
+while it is 0, for example during the synchronization of the node.
+
+=item * B<chia_peers>: full nodes connected to the node.
+
+=item * B<chia_netspace>, B<chia_time_to_win>: estimated space of the network, and the average time
+between two block wins to expect from it. Both are only meaningful once the node is synchronized.
+
+=back
+
+Values are unknown while Chia is not running.
+
+
+=head1 AUTHOR
+
+Jérôme Warnier (L<https://github.com/jwarnier>)
+
+
+=head1 LICENSE
+
+GPLv2 or later
+
+SPDX-License-Identifier: GPL-2.0-or-later
+
+
+=head1 MAGIC MARKERS
+
+ #%# family=contrib
+ #%# capabilities=autoconf
+
+=cut
+"""
+
+import http.client
+import json
+import os
+import ssl
+import sys
+
+SSL_DIR = os.path.expanduser(
+    os.environ.get("chia_ssl_dir", "~/.chia/mainnet/config/ssl"))
+PORTS = {
+    "full_node": int(os.environ.get("full_node_port", "8555")),
+    "farmer": int(os.environ.get("farmer_port", "8559")),
+}
+TIMEOUT = float(os.environ.get("rpc_timeout", "10"))
+FULL_NODE_PEER = 1  # chia NodeType.FULL_NODE
+RPC_ERRORS = (OSError, ValueError, RuntimeError, http.client.HTTPException)
+# The network height is one that this many peers have reached, so that a
+# single peer announcing a wrong height cannot skew the graph.
+PEERS_AGREEING = 3
+
+# graph -> (title, vlabel, extra graph lines, info, [(field, label, draw)])
+GRAPHS = {
+    "chia_height": (
+        "Chia blockchain height", "height", ["graph_args --base 1000 --alt-autoscale"],
+        "Height of the local full node and of the network, as seen by its peers.",
+        [("network", "network", "LINE1"), ("node", "this node", "LINE2")],
+    ),
+    "chia_behind": (
+        "Chia blocks behind the network", "blocks", ["graph_args --base 1000 -l 0"],
+        "Blocks the local full node still has to sync. Near 0 once synced.",
+        [("behind", "blocks behind", "AREA")],
+    ),
+    "chia_plots": (
+        "Chia plots", "plots", ["graph_args --base 1000 -l 0"],
+        "Plots farmed by all harvesters. A drop usually means a lost disk.",
+        [("plots", "farmed", "LINE2"), ("duplicates", "duplicates", "LINE1"),
+         ("failed", "failed to open", "LINE1"), ("nokey", "missing keys", "LINE1")],
+    ),
+    "chia_plot_space": (
+        "Chia plot space", "bytes", ["graph_args --base 1024 -l 0"],
+        "Size on disk of the plots farmed by all harvesters.",
+        [("size", "plots", "AREA")],
+    ),
+    "chia_signage_points": (
+        "Chia signage points", "signage points", ["graph_args --base 1000 -l 0"],
+        "Signage points the farmer holds in its cache, which spans roughly the "
+        "last 30 to 40 minutes. 0 while the node syncs: nothing is farmed then.",
+        [("points", "recent signage points", "AREA")],
+    ),
+    "chia_peers": (
+        "Chia peers", "connections", ["graph_args --base 1000 -l 0"],
+        "Full nodes connected to the local full node.",
+        [("full_nodes", "full nodes", "LINE2")],
+    ),
+    "chia_netspace": (
+        "Chia network space", "bytes", ["graph_args --base 1024 -l 0"],
+        "Estimated space of the whole network at the local node's height.",
+        [("space", "network space", "LINE2")],
+    ),
+    "chia_time_to_win": (
+        "Chia expected time to win", "days", ["graph_args --base 1000 -l 0"],
+        "Average time between block wins for this plot space. An estimate, only "
+        "meaningful once the node is synced.",
+        [("days", "days", "LINE2")],
+    ),
+}
+
+
+def rpc(service, method):
+    """Call a Chia RPC method; raise on any failure."""
+    context = ssl.create_default_context(
+        cafile=os.path.join(SSL_DIR, "ca", "private_ca.crt"))
+    context.check_hostname = False  # the certificates carry no useful host name
+    base = os.path.join(SSL_DIR, service, "private_" + service)
+    context.load_cert_chain(base + ".crt", base + ".key")
+    connection = http.client.HTTPSConnection(
+        "127.0.0.1", PORTS[service], context=context, timeout=TIMEOUT)
+    try:
+        connection.request(
+            "POST", "/" + method, "{}", {"Content-Type": "application/json"})
+        answer = json.loads(connection.getresponse().read())
+    finally:
+        connection.close()
+    if not answer.get("success"):
+        raise RuntimeError(f"{service} {method}: {answer.get('error')}")
+    return answer
+
+
+def network_height(state, peers):
+    """Best known network height, or None when there is too little to tell."""
+    own = state["peak"]["height"]
+    heights = sorted((p.get("peak_height") or 0 for p in peers), reverse=True)
+    if len(heights) >= PEERS_AGREEING:
+        return max(own, heights[PEERS_AGREEING - 1])
+    return own if state["sync"]["synced"] else None
+
+
+def collect():
+    """Return {(graph, field): value}; what could not be read is left out."""
+    values = {}
+    answers = {}
+    for service, method in (
+        ("full_node", "get_blockchain_state"), ("full_node", "get_connections"),
+        ("farmer", "get_harvesters_summary"), ("farmer", "get_signage_points"),
+    ):
+        try:
+            answers[method] = rpc(service, method)
+        except RPC_ERRORS as error:
+            print(f"{service} {method}: {error}", file=sys.stderr)
+
+    state = answers.get("get_blockchain_state", {}).get("blockchain_state")
+    if state and not state.get("peak"):
+        state = None  # empty database, or the node is still starting
+    peers = None
+    if "get_connections" in answers:
+        peers = [c for c in answers["get_connections"]["connections"]
+                 if c["type"] == FULL_NODE_PEER]
+        values["chia_peers", "full_nodes"] = len(peers)
+    if state:
+        values["chia_height", "node"] = state["peak"]["height"]
+        values["chia_netspace", "space"] = state["space"]
+        top = network_height(state, peers or [])
+        if top is not None:
+            values["chia_height", "network"] = top
+            values["chia_behind", "behind"] = top - state["peak"]["height"]
+
+    if "get_signage_points" in answers:
+        values["chia_signage_points", "points"] = len(
+            answers["get_signage_points"]["signage_points"])
+
+    if "get_harvesters_summary" in answers:
+        harvesters = answers["get_harvesters_summary"]["harvesters"]
+
+        def total(key):
+            return sum(h[key] for h in harvesters)
+
+        values["chia_plots", "plots"] = total("plots")
+        values["chia_plots", "duplicates"] = total("duplicates")
+        values["chia_plots", "failed"] = total("failed_to_open_filenames")
+        values["chia_plots", "nokey"] = total("no_key_filenames")
+        values["chia_plot_space", "size"] = total("total_plot_size")
+        effective = total("total_effective_plot_size")
+        if state and effective and state["space"] and state["average_block_time"]:
+            seconds = state["average_block_time"] * state["space"] / effective
+            values["chia_time_to_win", "days"] = round(seconds / 86400, 3)
+    return values
+
+
+def autoconf():
+    """Return the answer to munin-node-configure."""
+    key = os.path.join(SSL_DIR, "full_node", "private_full_node.key")
+    if not os.access(key, os.R_OK):
+        return f"no (cannot read {key})"
+    try:
+        rpc("full_node", "get_blockchain_state")
+    except RPC_ERRORS as error:
+        return f"no (no answer from the full node: {error})"
+    return "yes"
+
+
+def print_config(graph):
+    title, vlabel, extra, info, fields = GRAPHS[graph]
+    print(f"graph_title {title}")
+    print(f"graph_vlabel {vlabel}")
+    print("graph_category htc")
+    print("\n".join(extra))
+    print(f"graph_info {info}")
+    for field, label, draw in fields:
+        print(f"{field}.label {label}")
+        print(f"{field}.draw {draw}")
+
+
+def print_values(graph, values):
+    for field, _label, _draw in GRAPHS[graph][4]:
+        print(f"{field}.value {values.get((graph, field), 'U')}")
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "autoconf":
+        print(autoconf())
+        return
+    show_config = command == "config"
+    show_values = not show_config or os.environ.get("MUNIN_CAP_DIRTYCONFIG") == "1"
+    values = collect() if show_values else {}
+    for graph in GRAPHS:
+        print(f"multigraph {graph}")
+        if show_config:
+            print_config(graph)
+        if show_values:
+            print_values(graph, values)
+
+
+if __name__ == "__main__":
+    main()
