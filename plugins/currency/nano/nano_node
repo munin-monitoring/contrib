@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""
+=encoding utf8
+
+=head1 NAME
+
+nano_node - Munin plugin to monitor a Nano (XNO) node and the balances of Nano accounts
+
+
+=head1 APPLICABLE SYSTEMS
+
+Hosts running a Nano node (L<https://docs.nano.org/running-a-node/overview/>) with its RPC
+interface enabled. Requires Python 3.6 or later and no additional modules.
+
+
+=head1 CONFIGURATION
+
+The plugin only sends read-only RPC actions (block_count, peers and, if accounts are configured,
+account_balance). The defaults are:
+
+  [nano_node]
+  env.rpc_url http://127.0.0.1:7076
+  env.rpc_timeout 10
+  env.accounts
+
+"rpc_url" is the node's RPC address ("rpc.enable" and "rpc.address" in config-rpc.toml and
+config-node.toml). It may also be a public RPC proxy, for example
+https://node.somenano.com/proxy; some proxies refuse the "peers" action, and nano_peers is
+then unknown.
+
+"accounts" is an optional, space separated list of Nano addresses (nano_...). When it is set, the
+graph nano_balance shows the balance of each of them, in XNO.
+
+
+=head1 INTERPRETATION
+
+=over 4
+
+=item * B<nano_blocks>: blocks in the node's ledger, and how many of them are cemented
+(confirmed and final).
+
+=item * B<nano_uncemented>: blocks in the ledger that are not cemented yet, and unchecked blocks
+(received but not yet processed). Both stay low on a synchronized node.
+
+=item * B<nano_cemented_rate>: blocks cemented per second, which follows the network's
+transaction rate once the node is synchronized.
+
+=item * B<nano_peers>: peers the node is connected to.
+
+=item * B<nano_balance>: balance of each configured account, in XNO (1 XNO = 10^30 raw).
+
+=back
+
+Values are unknown while the node does not answer.
+
+
+=head1 AUTHOR
+
+dhyabi2 (L<https://github.com/dhyabi2>)
+
+
+=head1 LICENSE
+
+GPLv2 or later
+
+SPDX-License-Identifier: GPL-2.0-or-later
+
+
+=head1 MAGIC MARKERS
+
+ #%# family=contrib
+ #%# capabilities=autoconf
+
+=cut
+"""
+
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from decimal import Decimal
+
+RPC_URL = os.environ.get("rpc_url", "http://127.0.0.1:7076")
+TIMEOUT = float(os.environ.get("rpc_timeout", "10"))
+ACCOUNTS = os.environ.get("accounts", "").split()
+RAW_PER_XNO = Decimal(10) ** 30
+ADDRESS = re.compile(r"^(nano|xrb)_[13][13-9a-km-uw-z]{59}$")
+RPC_ERRORS = (OSError, ValueError, RuntimeError, urllib.error.URLError)
+
+# graph -> (title, vlabel, extra graph lines, info, [(field, label, draw, extra field lines)])
+GRAPHS = {
+    "nano_blocks": (
+        "Nano ledger blocks", "blocks", ["graph_args --base 1000 --alt-autoscale"],
+        "Blocks in the ledger of the local node, and how many of them are cemented.",
+        [("count", "in ledger", "LINE1", []), ("cemented", "cemented", "LINE2", [])],
+    ),
+    "nano_uncemented": (
+        "Nano blocks waiting", "blocks", ["graph_args --base 1000 -l 0"],
+        "Blocks in the ledger that are not cemented yet, and unchecked blocks. "
+        "Both stay low on a synchronized node.",
+        [("uncemented", "not cemented", "AREA", []), ("unchecked", "unchecked", "LINE1", [])],
+    ),
+    "nano_cemented_rate": (
+        "Nano blocks cemented", "blocks per ${graph_period}", ["graph_args --base 1000 -l 0"],
+        "Blocks cemented by the local node.",
+        [("cemented", "cemented", "LINE2", ["type DERIVE", "min 0"])],
+    ),
+    "nano_peers": (
+        "Nano peers", "peers", ["graph_args --base 1000 -l 0"],
+        "Peers the local node is connected to.",
+        [("peers", "peers", "LINE2", [])],
+    ),
+}
+
+
+def balance_fields():
+    """One field per configured account, named after the end of its address."""
+    return [("a_" + address[-8:], address[:11] + "..." + address[-6:], "LINE2", [])
+            for address in ACCOUNTS]
+
+
+def graphs():
+    result = dict(GRAPHS)
+    if ACCOUNTS:
+        result["nano_balance"] = (
+            "Nano account balances", "XNO", ["graph_args --base 1000"],
+            "Balance of the configured Nano accounts, in XNO.", balance_fields())
+    return result
+
+
+def rpc(action, **params):
+    """Send one RPC action to the node; raise on any failure."""
+    body = json.dumps(dict(action=action, **params)).encode()
+    request = urllib.request.Request(
+        RPC_URL, data=body,
+        # Some public proxies refuse urllib's default User-Agent.
+        headers={"Content-Type": "application/json", "User-Agent": "munin-nano_node"})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        answer = json.loads(response.read())
+    if "error" in answer:
+        raise RuntimeError(f"{action}: {answer['error']}")
+    return answer
+
+
+def raw_to_xno(raw):
+    """Convert a raw amount (a string of up to 39 digits) to XNO."""
+    return Decimal(raw) / RAW_PER_XNO
+
+
+def collect():
+    """Return {(graph, field): value}; what could not be read is left out."""
+    values = {}
+    try:
+        blocks = rpc("block_count")
+        count, cemented = int(blocks["count"]), int(blocks["cemented"])
+        values["nano_blocks", "count"] = count
+        values["nano_blocks", "cemented"] = cemented
+        values["nano_uncemented", "uncemented"] = count - cemented
+        values["nano_uncemented", "unchecked"] = int(blocks["unchecked"])
+        values["nano_cemented_rate", "cemented"] = cemented
+    except (*RPC_ERRORS, KeyError) as error:
+        print(f"block_count: {error}", file=sys.stderr)
+
+    try:
+        values["nano_peers", "peers"] = len(rpc("peers")["peers"] or {})
+    except (*RPC_ERRORS, KeyError, TypeError) as error:
+        print(f"peers: {error}", file=sys.stderr)
+
+    for (field, _label, _draw, _extra), address in zip(balance_fields(), ACCOUNTS):
+        if not ADDRESS.match(address):
+            print(f"account_balance: not a Nano address: {address}", file=sys.stderr)
+            continue
+        try:
+            balance = raw_to_xno(rpc("account_balance", account=address)["balance"])
+            values["nano_balance", field] = f"{balance:.6f}"
+        except (*RPC_ERRORS, KeyError, ArithmeticError) as error:
+            print(f"account_balance {address}: {error}", file=sys.stderr)
+    return values
+
+
+def autoconf():
+    """Return the answer to munin-node-configure."""
+    try:
+        rpc("block_count")
+    except (*RPC_ERRORS, KeyError) as error:
+        return f"no (no answer from the node RPC at {RPC_URL}: {error})"
+    return "yes"
+
+
+def print_config(graph, definition):
+    title, vlabel, extra, info, fields = definition
+    print(f"graph_title {title}")
+    print(f"graph_vlabel {vlabel}")
+    print("graph_category htc")
+    print("\n".join(extra))
+    print(f"graph_info {info}")
+    for field, label, draw, field_extra in fields:
+        print(f"{field}.label {label}")
+        print(f"{field}.draw {draw}")
+        for line in field_extra:
+            print(f"{field}.{line}")
+
+
+def print_values(graph, definition, values):
+    for field, _label, _draw, _extra in definition[4]:
+        print(f"{field}.value {values.get((graph, field), 'U')}")
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "autoconf":
+        print(autoconf())
+        return
+    show_config = command == "config"
+    show_values = not show_config or os.environ.get("MUNIN_CAP_DIRTYCONFIG") == "1"
+    values = collect() if show_values else {}
+    for graph, definition in graphs().items():
+        print(f"multigraph {graph}")
+        if show_config:
+            print_config(graph, definition)
+        if show_values:
+            print_values(graph, definition, values)
+
+
+if __name__ == "__main__":
+    main()
