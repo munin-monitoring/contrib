@@ -160,6 +160,9 @@ def rpc(service, method):
     context = ssl.create_default_context(
         cafile=os.path.join(SSL_DIR, "ca", "private_ca.crt"))
     context.check_hostname = False  # the certificates carry no useful host name
+    # Python 3.13 turns on strict X.509 checks by default, which Chia's own
+    # certificates fail ("Missing Authority Key Identifier"); Chia relaxes them too.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
     base = os.path.join(SSL_DIR, service, "private_" + service)
     context.load_cert_chain(base + ".crt", base + ".key")
     connection = http.client.HTTPSConnection(
