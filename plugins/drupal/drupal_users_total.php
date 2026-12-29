@@ -61,7 +61,7 @@ if (count($argv) === 2 && $argv[1] === 'config') {
 // Connect to database
 $dbh = new mysqli($host, $user, $pass, $db, $port);
 if (mysqli_connect_errno()) {
-  echo "Connecction failed: ".mysqli_connect_error(). PHP_EOL;
+  echo "Connection failed: ".mysqli_connect_error(). PHP_EOL;
   exit(1);
 }
 
