@@ -30,7 +30,7 @@
 
 
 /**
- * Environment variabels are set by munin's configuration
+ * Environment variables are set by munin's configuration
  * @see /etc/munin/plugin-conf.d/munin-node
  */
 $graph_period = getenv('graph_period');
