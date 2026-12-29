@@ -38,10 +38,13 @@ ID=${ID:-1};
 #  [du]
 #   user root
 #
-# - by default the value is in MegaBytes, to change it you should edit below line in the script to something else, recognizable by du (see man du)
+# - by default the value is in MegaBytes, to change it you can pass a UNIT parameter via environment
+#   as long as the value is recognizable by du (see man du)
 #   du -sm $DIR    in MB
 #   du -sk $DIR    in KB
-#
+UNIT=${UNIT:-m}
+VLABEL=${VLABEL:-size MB}
+
 #################################################################
 #
 # Changelog
@@ -70,19 +73,20 @@ fi
 if [ "$1" = "config" ]; then
 
 	echo "graph_title Directory size: $DIR"
-	echo "graph_vlabel size MB"
+	echo "graph_vlabel ${VLABEL}"
 	echo "graph_category disk"
 	echo "graph_info Size of $DIR"
+	echo "graph_args --base 1024 -l 0"
 	echo "dir$ID.label size"
 	echo "dir$ID.min 0"
-	echo "dir$ID.info Shows du -sm for specified directory"
+	echo "dir$ID.info Shows du -s$UNIT for specified directory"
 
 	exit 0
 fi
 
 echo -n "dir$ID.value "
 if [ -d $DIR ]; then
-    SIZE=`du -sm $DIR | cut -f1`
+    SIZE=`du -s$UNIT $DIR | cut -f1`
     echo $SIZE
     exit 0
 else
