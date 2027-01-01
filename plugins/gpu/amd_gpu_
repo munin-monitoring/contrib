@@ -31,8 +31,8 @@ http://www.mayankdaga.com/running-opencl-applications-remotely-on-amd-gpus/
 =head1 CONFIGURATION
 
 This is a wildcard plugin. The wildcard prefix link name should be the
-value to monitor: temp, clocks, fan, load or vcore. Which ones are available
-depends on the GPU.
+value to monitor: temp, clocks, fan, load, vcore or memory. Which ones are
+available depends on the GPU. "memory" needs the amdgpu driver.
 
 No configuration is needed with the amdgpu driver. Warning and critical
 temperatures are only set if they are configured.
@@ -204,6 +204,12 @@ kernel_value() {
 			;;
 		load) echo "load$1.value $(read_load "$gpu")" ;;
 		vcore) echo "vcore$1.value $(read_sensor "$gpu" in0_input)" ;;
+		memory)
+			echo "vram$1.value $(read_value "$gpu/mem_info_vram_used")"
+			echo "vramtotal$1.value $(read_value "$gpu/mem_info_vram_total")"
+			echo "gtt$1.value $(read_value "$gpu/mem_info_gtt_used")"
+			echo "gtttotal$1.value $(read_value "$gpu/mem_info_gtt_total")"
+			;;
 	esac
 }
 
@@ -224,7 +230,7 @@ fi
 # Check if suggest was requested
 if [ "$1" = "suggest" ]; then
 	if [ -n "$kernelGpus" ]; then
-		for quantity in temp clocks fan load vcore; do
+		for quantity in temp clocks fan load vcore memory; do
 			[ -n "$(kernel_numbers "$quantity")" ] && echo "$quantity"
 		done
 		exit 0
@@ -240,6 +246,12 @@ fi
 # Stop if there is nothing to monitor
 case $name in
 	temp | clocks | fan | load | vcore) ;;
+	memory)
+		if [ -z "$kernelGpus" ]; then
+			echo "The memory graph needs the amdgpu driver. Exiting."
+			exit 1
+		fi
+		;;
 	*)
 		echo "Can't run without a proper symlink. Exiting."
 		echo "Try running munin-node-configure --suggest."
@@ -358,6 +370,25 @@ if [ "$1" = "config" ]; then
 				gpuName=$(gpu_name "$number")
 				echo "vcore${number}.info Vcore information for $gpuName"
 				echo "vcore${number}.label Core voltage ($gpuName)"
+			done
+			;;
+		memory)
+			echo 'graph_title GPU memory'
+			echo 'graph_args --base 1024 -l 0'
+			echo 'graph_vlabel bytes'
+			echo 'graph_category memory'
+			echo "graph_info Memory of AMD GPUs, and main memory which they can use in addition"
+			for number in $gpuNumbers
+			do
+				gpuName=$(gpu_name "$number")
+				echo "vram${number}.info Used part of the GPU's own memory. For integrated GPUs, it is the part of the main memory which the firmware reserves."
+				echo "vram${number}.label VRAM used ($gpuName)"
+				echo "vramtotal${number}.info Size of the GPU's own memory"
+				echo "vramtotal${number}.label VRAM total ($gpuName)"
+				echo "gtt${number}.info Main memory which the GPU uses"
+				echo "gtt${number}.label GTT used ($gpuName)"
+				echo "gtttotal${number}.info Main memory which the GPU can use at most"
+				echo "gtttotal${number}.label GTT total ($gpuName)"
 			done
 			;;
 	esac
