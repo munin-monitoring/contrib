@@ -1,21 +1,41 @@
-#!/bin/bash
-# -*- bash -*-
+#!/bin/sh
+# -*- sh -*-
 
 : << =cut
 
 =head1 NAME
 
-amd_gpu_ - Wildcard plugin to monitor AMD GPUs. Uses aticonfig utility,
-usually bundled with AMD GPU driver, to obtain information. To use this
-plugin you have to make sure aticonfig will run without an active X
-server (i.e. without anyone being logged in via the GUI). For more
-information about this issue visit the link below:
+amd_gpu_ - Wildcard plugin to monitor AMD GPUs
+
+=head1 APPLICABLE SYSTEMS
+
+Linux hosts with AMD GPUs, integrated ones included, and one of these drivers:
+
+=over 4
+
+=item *
+
+The "amdgpu" driver of the kernel. The plugin reads the files of the kernel and
+needs no other software. It does not wake up a GPU which Linux switched off
+because it was idle: its load is then 0, and its sensors are unknown.
+
+=item *
+
+The former proprietary driver, with its aticonfig utility. You have to make sure
+aticonfig will run without an active X server (i.e. without anyone being logged
+in via the GUI). For more information about this issue visit the link below:
 http://www.mayankdaga.com/running-opencl-applications-remotely-on-amd-gpus/
+
+=back
 
 =head1 CONFIGURATION
 
 This is a wildcard plugin. The wildcard prefix link name should be the
-value to monitor.
+value to monitor: temp, clocks, fan, load, vcore or memory. Which ones are
+available depends on the GPU. "memory" needs the amdgpu driver.
+
+No configuration is needed with the amdgpu driver. Warning and critical
+temperatures are only set if they are configured.
 
 This plugin uses the following configuration variables:
 
@@ -27,14 +47,19 @@ This plugin uses the following configuration variables:
 
 =head2 DEFAULT CONFIGURATION
 
-The default configuration is to set "env.aticonfexec" to /usr/bin/aticonfig and
-assume warning and critical temperatures of 75 and 95 degrees celsius, respectively.
+With aticonfig, the default configuration is to set "env.aticonfexec" to
+/usr/bin/aticonfig and assume warning and critical temperatures of 75 and 95
+degrees celsius, respectively.
 
 =head2 EXAMPLE WILDCARD USAGE
 
 C<ln -s /usr/share/munin/plugins/amd_gpu_ /etc/munin/plugins/amd_gpu_temp>
 
 ...will monitor the temperature of available AMD GPUs.
+
+=head1 INTERPRETATION
+
+The example graphs were made by Munin from invented data, for one GPU.
 
 =head1 TODO
 
@@ -69,20 +94,151 @@ name=`basename $0 | sed 's/^amd_gpu_//g'`
 # Get location of aticonfig executable or use default
 atiConfigExec=${aticonfexec:-'/usr/bin/aticonfig'}
 
+# Files of the kernel's amdgpu driver
+driverDir=${driver_dir:-'/sys/bus/pci/drivers/amdgpu'}
+
+# Print the directories of the GPUs, named after their PCI addresses
+kernel_gpus() {
+	for gpu in "$driverDir"/*:*:*.*; do
+		[ -e "$gpu/mem_info_vram_total" ] && echo "$gpu"
+	done
+}
+
+# Print the path of a sensor of a GPU, e.g. "temp1_input", if it exists
+sensor_path() {
+	for path in "$1"/hwmon/hwmon*/"$2"; do
+		[ -e "$path" ] && echo "$path" && return 0
+	done
+	return 1
+}
+
+# Print the number in a file divided by $2, or U if there is none
+read_value() {
+	content=$(cat "$1" 2>/dev/null)
+	case $content in
+		'' | *[!0-9]*) echo U ;;
+		*) echo $((content / ${2:-1})) ;;
+	esac
+}
+
+is_asleep() {
+	case $(cat "$1/power/runtime_status" 2>/dev/null) in
+		suspend*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# Print a value of a sensor, or U, without waking up the GPU
+read_sensor() {
+	if is_asleep "$1"; then
+		echo U
+	else
+		read_value "$(sensor_path "$1" "$2")" "$3"
+	fi
+}
+
+# Print the load on average over about a second, as it changes quickly
+read_load() {
+	sum=0
+	count=0
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		if is_asleep "$1"; then
+			value=0
+		else
+			value=$(read_value "$1/gpu_busy_percent")
+		fi
+		[ "$value" != U ] && sum=$((sum + value)) && count=$((count + 1))
+		sleep 0.1
+	done
+	if [ "$count" -gt 0 ]; then
+		echo $(((sum + count / 2) / count))
+	else
+		echo U
+	fi
+}
+
+# Succeed if the GPU reports this quantity
+kernel_has() {
+	case $2 in
+		temp) sensor_path "$1" temp1_input ;;
+		clocks) sensor_path "$1" freq1_input ;;
+		memclock) sensor_path "$1" freq2_input ;;
+		fan) sensor_path "$1" fan1_input && sensor_path "$1" fan1_max ;;
+		load) [ -e "$1/gpu_busy_percent" ] ;;
+		vcore)
+			# integrated GPUs have the file, but always report 0
+			sensor_path "$1" in0_input && [ "$(read_sensor "$1" in0_input)" != 0 ]
+			;;
+	esac >/dev/null
+}
+
+# Print the directory of the GPU with this number, starting from 0
+kernel_gpu() {
+	echo "$kernelGpus" | sed -n "$(($1 + 1))p"
+}
+
+# Print the numbers of the GPUs which report this quantity
+kernel_numbers() {
+	number=0
+	for gpu in $kernelGpus; do
+		kernel_has "$gpu" "$1" && echo "$number"
+		number=$((number + 1))
+	done
+}
+
+# Print the value of the quantity for the GPU with this number
+kernel_value() {
+	gpu=$(kernel_gpu "$1")
+	case $name in
+		temp) echo "temp$1.value $(read_sensor "$gpu" temp1_input 1000)" ;;
+		clocks)
+			echo "coreclock$1.value $(read_sensor "$gpu" freq1_input 1000000)"
+			if kernel_has "$gpu" memclock; then
+				echo "memclock$1.value $(read_sensor "$gpu" freq2_input 1000000)"
+			fi
+			;;
+		fan)
+			speed=$(read_sensor "$gpu" fan1_input)
+			maximum=$(read_sensor "$gpu" fan1_max)
+			if [ "$speed" = U ] || [ "$maximum" = U ] || [ "$maximum" -eq 0 ]; then
+				echo "fan$1.value U"
+			else
+				echo "fan$1.value $((speed * 100 / maximum))"
+			fi
+			;;
+		load) echo "load$1.value $(read_load "$gpu")" ;;
+		vcore) echo "vcore$1.value $(read_sensor "$gpu" in0_input)" ;;
+		memory)
+			echo "vram$1.value $(read_value "$gpu/mem_info_vram_used")"
+			echo "vramtotal$1.value $(read_value "$gpu/mem_info_vram_total")"
+			echo "gtt$1.value $(read_value "$gpu/mem_info_gtt_used")"
+			echo "gtttotal$1.value $(read_value "$gpu/mem_info_gtt_total")"
+			;;
+	esac
+}
+
+kernelGpus=$(kernel_gpus)
+
 # Check if autoconf was requested
 if [ "$1" = "autoconf" ]; then
-	# Autoconf only returns yes if aticonfig exists and is executable
-	if [ -x $atiConfigExec ]; then
+	# Autoconf only returns yes with the amdgpu driver, or if aticonfig exists and is executable
+	if [ -n "$kernelGpus" ] || [ -x $atiConfigExec ]; then
 		echo yes
 		exit 0
 	else
-		echo "no (aticonfig executable not found)"
+		echo "no (neither the amdgpu driver nor aticonfig was found)"
 		exit 0
 	fi
 fi
 
 # Check if suggest was requested
 if [ "$1" = "suggest" ]; then
+	if [ -n "$kernelGpus" ]; then
+		for quantity in temp clocks fan load vcore memory; do
+			[ -n "$(kernel_numbers "$quantity")" ] && echo "$quantity"
+		done
+		exit 0
+	fi
 	echo "temp"
 	echo "clocks"
 	echo "fan"
@@ -91,16 +247,47 @@ if [ "$1" = "suggest" ]; then
 	exit 0
 fi
 
-# Get number of GPUs
-nGpusOutput=`$atiConfigExec --list-adapters`
+# Stop if there is nothing to monitor
+case $name in
+	temp | clocks | fan | load | vcore) ;;
+	memory)
+		if [ -z "$kernelGpus" ]; then
+			echo "The memory graph needs the amdgpu driver. Exiting."
+			exit 1
+		fi
+		;;
+	*)
+		echo "Can't run without a proper symlink. Exiting."
+		echo "Try running munin-node-configure --suggest."
+		exit 1
+		;;
+esac
 
-nGpus=`echo "$nGpusOutput" | wc -l`
-nGpus=$((nGpus - 2)) # Last two lines don't matter
-if [ $nGpus -eq 0 ]; then
-	# Exit if no GPUs found
-	echo "No AMD GPUs detected. Exiting."
-	exit 1
+# Get the numbers of the GPUs
+if [ -n "$kernelGpus" ]; then
+	gpuNumbers=$(kernel_numbers "$name")
+else
+	nGpusOutput=$($atiConfigExec --list-adapters)
+	nGpus=$(echo "$nGpusOutput" | wc -l)
+	nGpus=$((nGpus - 2)) # Last two lines don't matter
+	if [ $nGpus -eq 0 ]; then
+		# Exit if no GPUs found
+		echo "No AMD GPUs detected. Exiting."
+		exit 1
+	fi
+	gpuNumbers=$(seq 0 $((nGpus - 1)))
+	warning=${warning:-75}
+	critical=${critical:-95}
 fi
+
+# Print the name of the GPU with this number
+gpu_name() {
+	if [ -n "$kernelGpus" ]; then
+		basename "$(kernel_gpu "$1")"
+	else
+		echo "$nGpusOutput" | grep " $1\. " | cut -f 3 -d "." | sed -r 's/^[0-9]+ //'
+	fi
+}
 
 # Check if config was requested
 if [ "$1" = "config" ]; then
@@ -113,42 +300,42 @@ if [ "$1" = "config" ]; then
 			echo 'graph_vlabel Degrees (C)'
 			echo 'graph_category sensors'
 			echo "graph_info Temperature information for AMD GPUs"
-			nGpusCounter=0
-			while [ $nGpusCounter -lt $nGpus ]
+			for number in $gpuNumbers
 			do
-				gpuName=`echo "$nGpusOutput" | grep "\ $nGpusCounter\.\ " | cut -f 3 -d "." | sed -r 's/^[0-9]+\ //'`
-				echo "temp${nGpusCounter}.warning ${warning:-75}"
-				echo "temp${nGpusCounter}.critical ${critical:-95}"
-				echo "temp${nGpusCounter}.info Temperature information for $gpuName"
-				echo "temp${nGpusCounter}.label Temperature ($gpuName)"
-				: $(( nGpusCounter = $nGpusCounter + 1 ))
+				gpuName=$(gpu_name "$number")
+				[ -n "$warning" ] && echo "temp${number}.warning $warning"
+				[ -n "$critical" ] && echo "temp${number}.critical $critical"
+				echo "temp${number}.info Temperature information for $gpuName"
+				echo "temp${number}.label Temperature ($gpuName)"
 			done
 			;;
 		clocks)
-			# First determine max clock for each GPU...
-			read -a array <<< `$atiConfigExec --odgc | grep "Peak Range" |  grep -o "[0-9]*"`
-			maxclock=0
-			for element in "${array[@]}"
-			do
-				if [ "$element" -gt "$maxclock" ]; then
-					maxclock=$element
-				fi
-			done
-			# ...then output config data.
 			echo 'graph_title GPU clock'
-			echo "graph_args -l 0 -u $maxclock"
+			if [ -n "$kernelGpus" ]; then
+				echo 'graph_args -l 0'
+			else
+				# Determine max clock of all GPUs
+				maxclock=0
+				for element in $($atiConfigExec --odgc | grep "Peak Range" |  grep -o "[0-9]*")
+				do
+					if [ "$element" -gt "$maxclock" ]; then
+						maxclock=$element
+					fi
+				done
+				echo "graph_args -l 0 -u $maxclock"
+			fi
 			echo 'graph_vlabel MHz'
 			echo 'graph_category htc'
 			echo "graph_info Core and memory clock info for AMD GPUs"
-			nGpusCounter=0
-			while [ $nGpusCounter -lt $nGpus ]
+			for number in $gpuNumbers
 			do
-				gpuName=`echo "$nGpusOutput" | grep "\ $nGpusCounter\.\ " | cut -f 3 -d "." | sed -r 's/^[0-9]+\ //'`
-				echo "memclock${nGpusCounter}.info Memory clock information for $gpuName"
-				echo "memclock${nGpusCounter}.label Memory clock ($gpuName)"
-				echo "coreclock${nGpusCounter}.info Core clock information for $gpuName"
-				echo "coreclock${nGpusCounter}.label Core clock ($gpuName)"
-				: $(( nGpusCounter = $nGpusCounter + 1 ))
+				gpuName=$(gpu_name "$number")
+				if [ -z "$kernelGpus" ] || kernel_has "$(kernel_gpu "$number")" memclock; then
+					echo "memclock${number}.info Memory clock information for $gpuName"
+					echo "memclock${number}.label Memory clock ($gpuName)"
+				fi
+				echo "coreclock${number}.info Core clock information for $gpuName"
+				echo "coreclock${number}.label Core clock ($gpuName)"
 			done
 			;;
 		fan)
@@ -157,13 +344,11 @@ if [ "$1" = "config" ]; then
 			echo 'graph_vlabel Percentage'
 			echo 'graph_category sensors'
 			echo "graph_info Fan speed of AMD GPUs"
-			nGpusCounter=0
-			while [ $nGpusCounter -lt $nGpus ]
+			for number in $gpuNumbers
 			do
-				gpuName=`echo "$nGpusOutput" | grep "\ $nGpusCounter\.\ " | cut -f 3 -d "." | sed -r 's/^[0-9]+\ //'`
-				echo "fan${nGpusCounter}.info Fan speed information for $gpuName"
-				echo "fan${nGpusCounter}.label Fan speed ($gpuName)"
-				: $(( nGpusCounter = $nGpusCounter + 1 ))
+				gpuName=$(gpu_name "$number")
+				echo "fan${number}.info Fan speed information for $gpuName"
+				echo "fan${number}.label Fan speed ($gpuName)"
 			done
 			;;
 		load)
@@ -172,13 +357,11 @@ if [ "$1" = "config" ]; then
 			echo 'graph_vlabel Percentage'
 			echo 'graph_category htc'
 			echo "graph_info GPU load"
-			nGpusCounter=0
-			while [ $nGpusCounter -lt $nGpus ]
+			for number in $gpuNumbers
 			do
-				gpuName=`echo "$nGpusOutput" | grep "\ $nGpusCounter\.\ " | cut -f 3 -d "." | sed -r 's/^[0-9]+\ //'`
-				echo "load${nGpusCounter}.info Load information for $gpuName"
-				echo "load${nGpusCounter}.label Load ($gpuName)"
-				: $(( nGpusCounter = $nGpusCounter + 1 ))
+				gpuName=$(gpu_name "$number")
+				echo "load${number}.info Load information for $gpuName"
+				echo "load${number}.label Load ($gpuName)"
 			done
 			;;
 		vcore)
@@ -186,19 +369,31 @@ if [ "$1" = "config" ]; then
 			echo 'graph_vlabel mV'
 			echo 'graph_category sensors'
 			echo "graph_info GPU core voltage"
-			nGpusCounter=0
-			while [ $nGpusCounter -lt $nGpus ]
+			for number in $gpuNumbers
 			do
-				gpuName=`echo "$nGpusOutput" | grep "\ $nGpusCounter\.\ " | cut -f 3 -d "." | sed -r 's/^[0-9]+\ //'`
-				echo "vcore${nGpusCounter}.info Vcore information for $gpuName"
-				echo "vcore${nGpusCounter}.label Core voltage ($gpuName)"
-				: $(( nGpusCounter = $nGpusCounter + 1 ))
+				gpuName=$(gpu_name "$number")
+				echo "vcore${number}.info Vcore information for $gpuName"
+				echo "vcore${number}.label Core voltage ($gpuName)"
 			done
 			;;
-		*)
-			echo "Can't run without a proper symlink. Exiting."
-			echo "Try running munin-node-configure --suggest."
-			exit 1
+		memory)
+			echo 'graph_title GPU memory'
+			echo 'graph_args --base 1024 -l 0'
+			echo 'graph_vlabel bytes'
+			echo 'graph_category memory'
+			echo "graph_info Memory of AMD GPUs, and main memory which they can use in addition"
+			for number in $gpuNumbers
+			do
+				gpuName=$(gpu_name "$number")
+				echo "vram${number}.info Used part of the GPU's own memory. For integrated GPUs, it is the part of the main memory which the firmware reserves."
+				echo "vram${number}.label VRAM used ($gpuName)"
+				echo "vramtotal${number}.info Size of the GPU's own memory"
+				echo "vramtotal${number}.label VRAM total ($gpuName)"
+				echo "gtt${number}.info Main memory which the GPU uses"
+				echo "gtt${number}.label GTT used ($gpuName)"
+				echo "gtttotal${number}.info Main memory which the GPU can use at most"
+				echo "gtttotal${number}.label GTT total ($gpuName)"
+			done
 			;;
 	esac
 
@@ -207,40 +402,37 @@ fi
 
 # Get and print requested value for all available GPUs
 export DISPLAY=:0
-nGpusCounter=0
-while [ $nGpusCounter -lt $nGpus ]
+for number in $gpuNumbers
 do
+	if [ -n "$kernelGpus" ]; then
+		kernel_value "$number"
+		continue
+	fi
 	case $name in
 		temp)
-			value=`$atiConfigExec --adapter=$nGpusCounter --odgt | grep "Sensor 0: Temperature" | grep -o "[0-9]*\.[0-9]*"`
-			echo "temp${nGpusCounter}.value $value"
+			value=`$atiConfigExec --adapter="$number" --odgt | grep "Sensor 0: Temperature" | grep -o "[0-9]*\.[0-9]*"`
+			echo "temp${number}.value $value"
 			;;
 		clocks)
-			value=`$atiConfigExec --adapter=$nGpusCounter --odgc | grep "Current Clocks" | grep -o "[0-9]*"`
+			value=`$atiConfigExec --adapter="$number" --odgc | grep "Current Clocks" | grep -o "[0-9]*"`
 			coreClock=`echo "$value" | sed -n 1p`
-			echo "coreclock${nGpusCounter}.value $coreClock"
+			echo "coreclock${number}.value $coreClock"
 			memClock=`echo "$value" | sed -n 2p`
-			echo "memclock${nGpusCounter}.value $memClock"
+			echo "memclock${number}.value $memClock"
 			;;
 		fan)
-			value=`$atiConfigExec --adapter=$nGpusCounter --pplib-cmd "get fanspeed 0" | grep "Fan Speed" | grep -o "[0-9]*"`
-			echo "fan${nGpusCounter}.value $value"
+			value=`$atiConfigExec --adapter="$number" --pplib-cmd "get fanspeed 0" | grep "Fan Speed" | grep -o "[0-9]*"`
+			echo "fan${number}.value $value"
 			;;
 		load)
-			value=`$atiConfigExec --adapter=$nGpusCounter --odgc | grep "GPU load" | grep -o "[0-9]*"`
-			echo "load${nGpusCounter}.value $value"
+			value=`$atiConfigExec --adapter="$number" --odgc | grep "GPU load" | grep -o "[0-9]*"`
+			echo "load${number}.value $value"
 			;;
 		vcore)
-			value=`$atiConfigExec --adapter=$nGpusCounter --pplib-cmd "get activity" | grep "VDDC" | grep -o "[0-9]*"`
-			echo "vcore${nGpusCounter}.value $value"
-			;;
-		*)
-			echo "Can't run without a proper symlink. Exiting."
-			echo "Try running munin-node-configure --suggest."
-			exit 1
+			value=`$atiConfigExec --adapter="$number" --pplib-cmd "get activity" | grep "VDDC" | grep -o "[0-9]*"`
+			echo "vcore${number}.value $value"
 			;;
 	esac
-	: $(( nGpusCounter = $nGpusCounter + 1 ))
 done
 
 
