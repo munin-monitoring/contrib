@@ -57,6 +57,10 @@ really reading prompts or generating. There is a gap when it did not work.
 (multi-token prediction), which the model accepted. All its methods count together. There is a gap
 when it was not used.
 
+=item * B<lemonade_step_tokens>: average number of tokens which the model generated per step with
+speculative decoding. It would be 1 without it. The speed increases less than that, because
+proposing and checking tokens takes time too.
+
 =item * B<lemonade_models>: models in memory.
 
 =item * B<lemonade_npu>: how busy the NPU is. This graph only exists if Lemonade reports it or has
@@ -214,6 +218,21 @@ my @GRAPHS = (
                 'lemonade_llamacpp_spec_decode_num_accepted_tokens_total', 1,
                 @COUNTER, 'cdef accepted,drafted,/,100,*', 'draw LINE2',
                 'info Share of the tokens proposed in advance which the model kept'
+            ],
+        ],
+    },
+    {
+        name   => 'lemonade_step_tokens',
+        title  => 'Lemonade tokens per step',
+        vlabel => 'tokens per step',
+        info   => 'Average with speculative decoding, such as MTP. It would be 1 without it.',
+        extra  => ['graph_scale no'],
+        fields => [
+            [ 'steps', 'steps', 'lemonade_llamacpp_spec_decode_num_drafts_total', 1, @HIDDEN ],
+            [
+                'tokens', 'tokens', 'lemonade_llamacpp_spec_decode_num_accepted_tokens_total', 1,
+                @COUNTER, 'cdef tokens,steps,/,1,+', 'draw LINE2',
+                'info One token from the model itself, and those accepted from the proposed ones'
             ],
         ],
     },
